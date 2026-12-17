@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import logging
+import math
+import re
 import os
 from datetime import datetime, timezone
 from typing import Literal
@@ -359,6 +361,28 @@ class FallTemplateBot2026(ForecastBot):
             prediction_value=predicted_option_list, reasoning=reasoning
         )
 
+
+    @staticmethod
+    def _parse_explicit_numeric_percentiles(reasoning: str) -> list[Percentile] | None:
+        # Accept only one complete set of the requested percentiles, in order,
+        # with plain numbers already expressed in the requested question units.
+        pattern = r"(?im)^\s*Percentile\s+(10|20|40|60|80|90)\s*:\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))[ \t]*$"
+        matches = list(re.finditer(pattern, reasoning))
+        expected = [10, 20, 40, 60, 80, 90]
+        if [int(match.group(1)) for match in matches] != expected:
+            return None
+        if reasoning[matches[-1].end():].strip():
+            return None
+        values = [float(match.group(2)) for match in matches]
+        if not all(math.isfinite(value) for value in values):
+            return None
+        if not all(a < b for a, b in zip(values, values[1:])):
+            return None
+        return [
+            Percentile(percentile=p / 100, value=value)
+            for p, value in zip(expected, values)
+        ]
+
     ##################################### NUMERIC QUESTIONS #####################################
 
     async def _run_forecast_on_numeric(
@@ -393,7 +417,7 @@ class FallTemplateBot2026(ForecastBot):
 
             Formatting Instructions:
             - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
-            - Never use scientific notation.
+            - Never use scientific notation. Use plain decimal numbers in the requested units, with no commas, symbols, or words on the final percentile lines.
             - Always start with a smaller number (more negative if negative) and then increase from there. The value for percentile 10 should always be less than the value for percentile 20, and so on.
 
             Before answering you write:
@@ -442,13 +466,18 @@ class FallTemplateBot2026(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
-        percentile_list: list[Percentile] = await structure_output(
-            reasoning,
-            list[Percentile],
-            model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
-            num_validation_samples=self._structure_output_validation_samples,
-        )
+        # The forecast prompt requests six explicit numeric percentile lines.
+        # Parse an unambiguous complete final block locally to avoid relying on
+        # another LLM to translate numbers into JSON.
+        percentile_list = self._parse_explicit_numeric_percentiles(reasoning)
+        if percentile_list is None:
+            percentile_list = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=parsing_instructions,
+                num_validation_samples=self._structure_output_validation_samples,
+            )
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
