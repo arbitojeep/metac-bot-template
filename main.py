@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -21,7 +22,7 @@ from forecasting_tools import (
     BinaryQuestion,
     ForecastBot,
     GeneralLlm,
-    MetaculusClient,
+    ForecastReport,
     MetaculusQuestion,
     MultipleChoiceQuestion,
     NumericDistribution,
@@ -125,7 +126,7 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    _structure_output_validation_samples = 1
 
     ##################################### RESEARCH #####################################
 
@@ -158,7 +159,11 @@ class FallTemplateBot2026(ForecastBot):
                 )
                 research = await searcher.invoke(prompt)
             elif researcher == "keenable":
-                research = await KeenableSearcher().invoke(question.question_text)
+                try:
+                    research = await KeenableSearcher().invoke(question.question_text)
+                except Exception as exc:
+                    logger.warning("Free research unavailable (%s); continuing without current search results.", type(exc).__name__)
+                    research = "Current web research is unavailable. Do not invent recent evidence; account for the additional uncertainty."
             elif not researcher or researcher == "None" or researcher == "no_research":
                 research = ""
             else:
@@ -703,68 +708,55 @@ if __name__ == "__main__":
     args = parser.parse_args()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
+    # Fail closed when the free provider key is missing. Never fall back to paid models.
+    if run_mode == "metaculus_cup":
+        logger.info("Metaculus Cup is disabled: this bot targets only Fall FutureEval.")
+        raise SystemExit(0)
     check_environment(strict=True)
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        raise SystemExit("Missing OPENROUTER_API_KEY; no paid fallback will be used.")
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    # Free-only routing through LiteLLM's OpenRouter provider.
+    # The actual OpenRouter model ID is openrouter/free; the first prefix
+    # selects the provider and is removed by LiteLLM.
+    free_model = "openrouter/openrouter/free"
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        llms={
+            "default": GeneralLlm(
+                model=free_model,
+                temperature=0.3,
+                timeout=120,
+                allowed_tries=1,
+            ),
+            "summarizer": GeneralLlm(model=free_model, timeout=120, allowed_tries=1),
+            "researcher": "keenable",
+            "parser": GeneralLlm(model=free_model, timeout=120, allowed_tries=1),
+        },
     )
 
-    # Per-mode tournament URL shown in the summary banner footer. These
-    # piggyback on the forecasting_tools SDK constants and need updating
-    # whenever those rotate seasons.
+    # Tournament URL shown in the summary banner footer.
     TOURNAMENT_URLS = {
         "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
-        "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
         "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
     }
 
     # Dispatch on mode. Each branch produces a list of ForecastReport (or
     # exceptions, since return_exceptions=True) which then flows into the
     # summary printers below.
-    client = MetaculusClient()
     if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-            )
-        )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
-            )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
-    elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        template_bot.skip_previously_forecasted_questions = False
+        # Explicit project ID: do not silently submit to other competitions.
         forecast_reports = asyncio.run(
             template_bot.forecast_on_tournament(
-                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
+                "fall-futureeval-2026", return_exceptions=True
             )
         )
     elif run_mode == "test_questions":
@@ -784,3 +776,12 @@ if __name__ == "__main__":
         will_publish=publish_to_metaculus,
         tournament_url=TOURNAMENT_URLS.get(run_mode),
     )
+
+    # A scheduled run with no eligible questions is normal; a test without
+    # any valid forecasts, or a run with forecast errors, must not look green.
+    if any(isinstance(report, BaseException) for report in forecast_reports):
+        raise SystemExit(1)
+    if run_mode == "test_questions" and not any(
+        isinstance(report, ForecastReport) for report in forecast_reports
+    ):
+        raise SystemExit("Test produced no valid forecasts.")
