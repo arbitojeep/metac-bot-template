@@ -759,15 +759,18 @@ if __name__ == "__main__":
         logger.info("Metaculus Cup is disabled: this bot targets only Fall FutureEval.")
         raise SystemExit(0)
     check_environment(strict=True)
-    if not os.getenv("OPENROUTER_API_KEY", "").strip():
-        raise SystemExit("Missing OPENROUTER_API_KEY; no paid fallback will be used.")
+    if not os.getenv("OPENAI_API_KEY", "").strip().startswith("tl-"):
+        raise SystemExit("Set the AMD Token Lab key in the GitHub OPENAI_API_KEY secret (tl- prefix); no paid fallback will be used.")
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Free-only routing through LiteLLM's OpenRouter provider.
-    # The actual OpenRouter model ID is openrouter/free; the first prefix
-    # selects the provider and is removed by LiteLLM.
-    free_model = "openrouter/openrouter/free"
+    # Existing Actions workflows expose OPENAI_API_KEY. AMD uses the same
+    # protocol; pin the endpoint so credentials never go to OpenAI itself.
+    amd_base = "https://api.tokenlab.amd.com/v1"
+    os.environ["OPENAI_BASE_URL"] = amd_base
+    os.environ["OPENAI_API_BASE"] = amd_base
+    amd_model = "openai/Gemma-4-31B-IT"
+    logger.info("Using AMD Token Lab: Gemma-4-31B-IT")
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
         predictions_per_research_report=1,
@@ -775,17 +778,19 @@ if __name__ == "__main__":
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
-        extra_metadata_in_explanation=True,
+        extra_metadata_in_explanation=False,
         llms={
             "default": GeneralLlm(
-                model=free_model,
+                model=amd_model,
+                api_base=amd_base,
                 temperature=0.3,
-                timeout=120,
+                max_tokens=4096,
+                timeout=180,
                 allowed_tries=1,
             ),
-            "summarizer": GeneralLlm(model=free_model, timeout=120, allowed_tries=1),
+            "summarizer": GeneralLlm(model=amd_model, api_base=amd_base, max_tokens=4096, timeout=180, allowed_tries=1),
             "researcher": "keenable",
-            "parser": GeneralLlm(model=free_model, timeout=120, allowed_tries=1),
+            "parser": GeneralLlm(model=amd_model, api_base=amd_base, max_tokens=4096, timeout=180, allowed_tries=1),
         },
     )
 
